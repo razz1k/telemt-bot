@@ -9,8 +9,10 @@
 #
 # NOTE: No procd_add_reload_trigger here — the bot must NOT restart
 # when the main telemt config changes (uci commit telemt). The bot
-# survives proxy restarts and reports them to the admin. Restart the
-# bot manually only when bot_token or bot_chat_id changes.
+# survives proxy restarts and reports them to the admin.
+# Changing bot_token or bot_chat_id requires a FULL service restart
+# (/etc/init.d/telemt-bot restart), not a soft reload — Admin Chat IDs
+# are read once at process start.
 # ==============================================================================
 
 START=99
@@ -36,11 +38,13 @@ start_service() {
         return 0
     }
 
-    local token chat_id
+    local token chat_id chat_ids
     config_get token general bot_token ""
     config_get chat_id general bot_chat_id ""
+    # bot_chat_id may be a comma-separated list; require at least one non-empty ID
+    chat_ids=$(printf '%s' "$chat_id" | tr ',' ' ' | awk '{$1=$1}1')
 
-    [ -n "$token" ] && [ -n "$chat_id" ] || {
+    [ -n "$token" ] && [ -n "$chat_ids" ] || {
         logger -t telemt-bot "Error: bot_token or bot_chat_id not configured."
         return 1
     }
@@ -52,7 +56,7 @@ start_service() {
     procd_set_param stderr 1
     procd_close_instance
 
-    logger -t telemt-bot "Service started (chat_id=${chat_id})."
+    logger -t telemt-bot "Service started (chat_id=${chat_ids})."
 }
 
 stop_service() {
