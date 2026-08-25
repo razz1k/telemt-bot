@@ -18,12 +18,41 @@ BOT_VERSION="3.4.0"
 # 0. UCI Config & Auth
 # ──────────────────────────────────────────────
 TOKEN=$(uci -q get telemt.general.bot_token)
-ADMIN_ID=$(uci -q get telemt.general.bot_chat_id)
 
-if [ -z "$TOKEN" ] || [ -z "$ADMIN_ID" ]; then
+# Parse bot_chat_id as comma-separated list (trim spaces, skip empty). No hard limit.
+# Supports negative group/channel IDs. Single-ID configs keep working unchanged.
+ADMIN_IDS=""
+_raw_chat_ids=$(uci -q get telemt.general.bot_chat_id)
+_old_ifs=$IFS
+IFS=,
+for _cid in $_raw_chat_ids; do
+    IFS=$_old_ifs
+    # Trim leading/trailing whitespace (IFS must be default for word-split trim)
+    set -- $_cid
+    _cid=$*
+    [ -z "$_cid" ] && { IFS=,; continue; }
+    if [ -z "$ADMIN_IDS" ]; then
+        ADMIN_IDS="$_cid"
+    else
+        ADMIN_IDS="${ADMIN_IDS} ${_cid}"
+    fi
+    IFS=,
+done
+IFS=$_old_ifs
+unset _raw_chat_ids _old_ifs _cid
+
+# First ID kept as ADMIN_ID for fallback when no initiator chat is set
+ADMIN_ID=""
+set -- $ADMIN_IDS
+ADMIN_ID=$1
+
+if [ -z "$TOKEN" ] || [ -z "$ADMIN_IDS" ]; then
     logger -t telemt-bot "FATAL: Bot token or Admin Chat ID not set in UCI."
     exit 1
 fi
+
+# Chat that initiated the current command (replies/edits/documents go here)
+CURRENT_CHAT_ID=""
 
 API_URL="https://api.telegram.org/bot${TOKEN}"
 OFFSET=0
@@ -31,6 +60,16 @@ STATE_FILE="/tmp/telemt_bot_state"
 CACHED_PROXY=""
 UCI_LOCK="/tmp/telemt_uci.lock"
 HEALTH_STATE_FILE="/tmp/telemt_health_state"
+
+# Return 0 if chat_id is in the configured admin list
+is_admin_chat() {
+    local cid="$1" id
+    [ -z "$cid" ] && return 1
+    for id in $ADMIN_IDS; do
+        [ "$cid" = "$id" ] && return 0
+    done
+    return 1
+}
 
 # ──────────────────────────────────────────────
 # 0a. Timeouts (seconds) — tuned for interactive responsiveness
@@ -453,20 +492,44 @@ api_poll() {
 # 2. MESSAGING LAYER
 # ==============================================================================
 
+# Resolve target chat: initiator when set, otherwise first admin ID
+_target_chat_id() {
+    if [ -n "$CURRENT_CHAT_ID" ]; then
+        echo "$CURRENT_CHAT_ID"
+    else
+        echo "$ADMIN_ID"
+    fi
+}
+
 send_message() {
     local text="$1" keyboard="$2"
+    local chat_id
+    chat_id=$(_target_chat_id)
     text=$(printf "%s" "$text" | tr -d '\r\t' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
-    local json="{\"chat_id\":\"${ADMIN_ID}\",\"text\":\"${text}\",\"parse_mode\":\"HTML\""
+    local json="{\"chat_id\":\"${chat_id}\",\"text\":\"${text}\",\"parse_mode\":\"HTML\""
     [ -n "$keyboard" ] && json="${json},\"reply_markup\":${keyboard}"
     json="${json}}"
     api_request "sendMessage" "$json" >/dev/null
 }
 
+# Fan-out a message to every configured admin chat (health/socks/startup)
+broadcast_message() {
+    local text="$1" keyboard="$2"
+    local saved="$CURRENT_CHAT_ID" id
+    for id in $ADMIN_IDS; do
+        CURRENT_CHAT_ID="$id"
+        send_message "$text" "$keyboard"
+    done
+    CURRENT_CHAT_ID="$saved"
+}
+
 # Send message and return message_id for later edit-in-place
 send_message_get_id() {
     local text="$1" keyboard="$2"
+    local chat_id
+    chat_id=$(_target_chat_id)
     text=$(printf "%s" "$text" | tr -d '\r\t' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
-    local json="{\"chat_id\":\"${ADMIN_ID}\",\"text\":\"${text}\",\"parse_mode\":\"HTML\""
+    local json="{\"chat_id\":\"${chat_id}\",\"text\":\"${text}\",\"parse_mode\":\"HTML\""
     [ -n "$keyboard" ] && json="${json},\"reply_markup\":${keyboard}"
     json="${json}}"
     local resp=$(api_request "sendMessage" "$json")
@@ -476,9 +539,11 @@ send_message_get_id() {
 # Edit existing message in place (no new message in chat)
 edit_message() {
     local msg_id="$1" text="$2" keyboard="$3"
+    local chat_id
+    chat_id=$(_target_chat_id)
     [ -z "$msg_id" ] && { send_message "$text" "$keyboard"; return; }
     text=$(printf "%s" "$text" | tr -d '\r\t' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
-    local json="{\"chat_id\":\"${ADMIN_ID}\",\"message_id\":${msg_id},\"text\":\"${text}\",\"parse_mode\":\"HTML\""
+    local json="{\"chat_id\":\"${chat_id}\",\"message_id\":${msg_id},\"text\":\"${text}\",\"parse_mode\":\"HTML\""
     [ -n "$keyboard" ] && json="${json},\"reply_markup\":${keyboard}"
     json="${json}}"
     api_request "editMessageText" "$json" >/dev/null
@@ -487,6 +552,8 @@ edit_message() {
 send_document() {
     local file_path="$1" caption="$2"
     local proxy="$CACHED_PROXY" res=""
+    local chat_id
+    chat_id=$(_target_chat_id)
 
     # Try curl (supports both socks and multipart natively)
     if command -v curl >/dev/null 2>&1; then
@@ -499,7 +566,7 @@ send_document() {
                 --connect-timeout "$CURL_CONNECT_TIMEOUT" \
                 --max-time 30 \
                 $proxy_flag \
-                -F "chat_id=${ADMIN_ID}" \
+                -F "chat_id=${chat_id}" \
                 -F "document=@${file_path}" \
                 -F "caption=${caption}" \
                 -F "parse_mode=HTML" \
@@ -514,7 +581,7 @@ send_document() {
                 --connect-timeout "$CURL_CONNECT_TIMEOUT" \
                 --max-time 30 \
                 --resolve "api.telegram.org:443:${ip}" \
-                -F "chat_id=${ADMIN_ID}" \
+                -F "chat_id=${chat_id}" \
                 -F "document=@${file_path}" \
                 -F "caption=${caption}" \
                 -F "parse_mode=HTML" \
@@ -525,7 +592,7 @@ send_document() {
 
     # Tier 2 fallback: uclient-fetch with manual multipart boundary
     local bound="----TelemtBotBoundary" tmp_body="/tmp/tg_upload.tmp"
-    printf -- "--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n" "$bound" "$ADMIN_ID" > "$tmp_body"
+    printf -- "--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n" "$bound" "$chat_id" > "$tmp_body"
     [ -n "$caption" ] && printf -- "--%s\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n%s\r\n" "$bound" "$caption" >> "$tmp_body"
     printf -- "--%s\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n" "$bound" >> "$tmp_body"
     printf -- "--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: text/plain\r\n\r\n" "$bound" "$(basename "$file_path")" >> "$tmp_body"
@@ -634,15 +701,15 @@ health_check_tick() {
     if [ "$prev_proc" != "unknown" ]; then
         if [ "$cur_proc" = "stopped" ] && [ "$prev_proc" != "stopped" ]; then
             logger -t telemt-bot "HEALTH: Telemt process CRASHED (was PID ${prev_proc})"
-            send_message "${E_ERR} <b>ALERT:</b> Telemt proxy process has stopped!\n\nUse /menu to restart."
+            broadcast_message "${E_ERR} <b>ALERT:</b> Telemt proxy process has stopped!\n\nUse /menu to restart."
         elif [ "$cur_proc" != "stopped" ] && [ "$prev_proc" = "stopped" ]; then
             logger -t telemt-bot "HEALTH: Telemt process recovered (PID ${cur_proc})"
             cache_versions
-            send_message "${E_OK} <b>Recovered:</b> Telemt proxy is running (PID: ${cur_proc}, v${CACHED_CORE_VER})."
+            broadcast_message "${E_OK} <b>Recovered:</b> Telemt proxy is running (PID: ${cur_proc}, v${CACHED_CORE_VER})."
         elif [ "$cur_proc" != "stopped" ] && [ "$prev_proc" != "stopped" ] && [ "$cur_proc" != "$prev_proc" ]; then
             logger -t telemt-bot "HEALTH: Telemt RESTARTED (PID ${prev_proc} -> ${cur_proc})"
             cache_versions
-            send_message "${E_RST} <b>Proxy restarted</b> (PID: ${cur_proc}, v${CACHED_CORE_VER})"
+            broadcast_message "${E_RST} <b>Proxy restarted</b> (PID: ${cur_proc}, v${CACHED_CORE_VER})"
         fi
     fi
 
@@ -651,12 +718,12 @@ health_check_tick() {
         if [ "$cur_socks" = "unreachable" ] && [ "$prev_socks" = "reachable" ]; then
             logger -t telemt-bot "HEALTH: SOCKS upstream DOWN"
             if socks_notify_enabled; then
-                send_message "${E_WARN} <b>ALERT:</b> SOCKS upstream is unreachable!\nBot switched to: <b>${LAST_ROUTE}</b> route.\n\nProxy: <code>${CACHED_PROXY}</code>"
+                broadcast_message "${E_WARN} <b>ALERT:</b> SOCKS upstream is unreachable!\nBot switched to: <b>${LAST_ROUTE}</b> route.\n\nProxy: <code>${CACHED_PROXY}</code>"
             fi
         elif [ "$cur_socks" = "reachable" ] && [ "$prev_socks" = "unreachable" ]; then
             logger -t telemt-bot "HEALTH: SOCKS upstream recovered"
             if socks_notify_enabled; then
-                send_message "${E_OK} <b>Recovered:</b> SOCKS upstream is back online.\nProxy: <code>${CACHED_PROXY}</code>"
+                broadcast_message "${E_OK} <b>Recovered:</b> SOCKS upstream is back online.\nProxy: <code>${CACHED_PROXY}</code>"
             fi
         fi
     fi
@@ -2149,7 +2216,7 @@ if [ "$_proxy_st" = "RUNNING" ]; then
     fi
 fi
 _kb_start="{\"inline_keyboard\":[[{\"text\":\"${E_BACK} Main Menu\",\"callback_data\":\"/menu\"}]]}"
-send_message "${E_PRF} <b>telemt-bot v${BOT_VERSION}</b> started\n${E_SET} ${_ts} | Route: <b>${LAST_ROUTE}</b>\n${E_STAT} Proxy: ${_proxy_st} | Users: ${_ucnt}${_startup_extra}" "$_kb_start"
+broadcast_message "${E_PRF} <b>telemt-bot v${BOT_VERSION}</b> started\n${E_SET} ${_ts} | Route: <b>${LAST_ROUTE}</b>\n${E_STAT} Proxy: ${_proxy_st} | Users: ${_ucnt}${_startup_extra}" "$_kb_start"
 
 while true; do
     response=$(api_poll)
@@ -2177,7 +2244,8 @@ while true; do
 
         [ -n "$u_name" ] && u_name="@${u_name}" || u_name="Unknown User"
 
-        if [ "$chat_id" = "$ADMIN_ID" ] && [ -n "$text" ]; then
+        if is_admin_chat "$chat_id" && [ -n "$text" ]; then
+            CURRENT_CHAT_ID="$chat_id"
             if [ -f "$STATE_FILE" ]; then
                 logger -t telemt-bot "Audit: ${u_name} (ID: ${chat_id}) -> Interactive Input"
             else
@@ -2188,6 +2256,7 @@ while true; do
             if [ -n "$callback_id" ]; then
                 api_request "answerCallbackQuery" "{\"callback_query_id\":\"${callback_id}\"}" >/dev/null
             fi
+            CURRENT_CHAT_ID=""
         elif [ -n "$chat_id" ] && [ -n "$text" ]; then
             logger -t telemt-bot "SECURITY WARNING: Unauthorized access from ${u_name} (ID: ${chat_id}) -> Cmd: ${text}"
         fi
