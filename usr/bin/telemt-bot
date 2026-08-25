@@ -18,12 +18,21 @@ BOT_VERSION="3.4.0"
 # 0. UCI Config & Auth
 # ──────────────────────────────────────────────
 TOKEN=$(uci -q get telemt.general.bot_token)
-# bot_chat_id: comma-separated admin chat IDs (single ID still supported).
-# Negative group/channel IDs allowed. No hard limit on count.
+# bot_chat_id: comma-separated list of admin chat IDs (single ID still supported).
+# Negative group/channel IDs are allowed. No hard limit on count.
 # Parsed into space-separated ADMIN_IDS (POSIX ash, no arrays).
+# Empty / whitespace-only / comma-only values fail startup (same as before).
 _ADMIN_CHAT_ID_RAW=$(uci -q get telemt.general.bot_chat_id)
-ADMIN_IDS=$(printf '%s' "$_ADMIN_CHAT_ID_RAW" | tr ',' ' ' | awk '{$1=$1}1')
-unset _ADMIN_CHAT_ID_RAW
+ADMIN_IDS=""
+for _aid in $(printf '%s' "$_ADMIN_CHAT_ID_RAW" | tr ',' ' '); do
+    [ -z "$_aid" ] && continue
+    if [ -z "$ADMIN_IDS" ]; then
+        ADMIN_IDS="$_aid"
+    else
+        ADMIN_IDS="${ADMIN_IDS} ${_aid}"
+    fi
+done
+unset _aid _ADMIN_CHAT_ID_RAW
 # First ID kept as ADMIN_ID for fallback when no initiator chat is set
 ADMIN_ID="${ADMIN_IDS%% *}"
 # Chat that issued the current command (replies/edits/documents go here)
